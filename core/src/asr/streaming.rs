@@ -1267,9 +1267,9 @@ async fn connect(
             .map_err(|error| error.to_string());
     }
     let request = provider.build_request(config, profile, key)?;
-    tokio_tungstenite::connect_async(request)
+    // 通过统一代理层建立云端 WebSocket（支持 Windows 系统代理与 HTTP/SOCKS5 代理）。
+    crate::system_proxy::connect_websocket(request)
         .await
-        .map(|(socket, _)| socket)
         .map_err(|error| provider.connection_error(error))
 }
 

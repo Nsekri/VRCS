@@ -39,6 +39,7 @@ mod server;
 mod smart_turn;
 mod startup;
 mod subtitle_output;
+mod system_proxy;
 mod translation;
 mod unitext;
 mod vad;
@@ -469,7 +470,8 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // Keep ring as the TLS crypto provider to avoid CMake/NASM build toolchain requirements.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    // 统一挂载动态系统代理（支持环境变量与 Windows 系统代理，回环地址自动直连）。
+    reqwest::Client::builder().proxy(reqwest::Proxy::custom(system_proxy::resolve_http_proxy))
 }
 
 pub(crate) fn http_client() -> reqwest::Client {

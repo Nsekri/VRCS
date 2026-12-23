@@ -1,0 +1,156 @@
+name: Fork Windows Release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: fork-windows-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64-release:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CMAKE_GENERATOR: Visual Studio 17 2022
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.build
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fork-release-windows-x64-vulkan
+          save-if: true
+          workspaces: . -> .build
+
+      - name: Check Rust formatting
+        continue-on-error: true
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Lint and test system_proxy in vrcs-core
+        shell: pwsh
+        run: |
+          cargo clippy -p vrcs-core --all-targets --locked -- -D warnings
+          cargo test -p vrcs-core --locked system_proxy::
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build optimized unsigned Windows Release (NSIS + Portable)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tauriConfigPath = "apps/desktop/src-tauri/tauri.conf.json"
+          $templatePath = "apps/desktop/src-tauri/tauri.release.conf.json"
+          $generatedPath = "apps/desktop/src-tauri/tauri.fork-release.generated.conf.json"
+
+          $baseConfig = Get-Content -LiteralPath $tauriConfigPath -Raw | ConvertFrom-Json
+          $version = $baseConfig.version
+
+          # 基于官方正式版配置生成无签名 Fork 打包配置（关闭指向原仓库的自动更新签名产物）。
+          $releaseConfig = Get-Content -LiteralPath $templatePath -Raw | ConvertFrom-Json
+          $releaseConfig.bundle.createUpdaterArtifacts = $false
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD $generatedPath),
+            ($releaseConfig | ConvertTo-Json -Depth 10),
+            $utf8NoBom
+          )
+
+          try {
+            npm --workspace apps/desktop run tauri -- build `
+              --features vulkan `
+              --config src-tauri/tauri.fork-release.generated.conf.json `
+              --bundles nsis `
+              --no-sign `
+              -- --locked
+            if ($LASTEXITCODE -ne 0) {
+              throw "Tauri release build failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            Remove-Item -LiteralPath $generatedPath -Force -ErrorAction SilentlyContinue
+          }
+
+          $releaseRoot = Join-Path $env:CARGO_TARGET_DIR "release"
+          $desktopExe = Join-Path $releaseRoot "vrcs-desktop.exe"
+          if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
+            throw "Built executable not found: $desktopExe"
+          }
+
+          # 执行正式版启动自检。
+          $selfTestStdout = Join-Path $env:RUNNER_TEMP "release-self-test.stdout.log"
+          $selfTestStderr = Join-Path $env:RUNNER_TEMP "release-self-test.stderr.log"
+          try {
+            $process = Start-Process -FilePath $desktopExe -ArgumentList "--release-self-test" `
+              -WorkingDirectory $releaseRoot -PassThru -WindowStyle Hidden `
+              -RedirectStandardOutput $selfTestStdout -RedirectStandardError $selfTestStderr
+            $exited = $process.WaitForExit(120000)
+            if (-not $exited) {
+              try { $process.Kill() } catch {}
+              try { $process.WaitForExit(5000) | Out-Null } catch {}
+              throw "Release self-test timed out after 120 seconds"
+            }
+            if ($process.ExitCode -ne 0) {
+              foreach ($s in @($selfTestStdout, $selfTestStderr)) {
+                if (Test-Path -LiteralPath $s) {
+                  $txt = (Get-Content -LiteralPath $s -Raw).Trim()
+                  if ($txt) { Write-Host $txt }
+                }
+              }
+              throw "Release self-test failed with exit code $($process.ExitCode)"
+            }
+          }
+          finally {
+            Remove-Item -LiteralPath $selfTestStdout, $selfTestStderr -Force -ErrorAction SilentlyContinue
+          }
+
+          $artifactRoot = Join-Path $env:GITHUB_WORKSPACE "fork-release-artifacts"
+          $portableRoot = Join-Path $artifactRoot "portable"
+          New-Item -ItemType Directory -Path $portableRoot -Force | Out-Null
+
+          # 收集 NSIS 正式安装包。
+          $nsisDir = Join-Path $releaseRoot "bundle\nsis"
+          $installers = @(Get-ChildItem -LiteralPath $nsisDir -Filter "*.exe" -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer in $nsisDir, found $($installers.Count)"
+          }
+          $setupName = "VRCS-$version-system-proxy-windows-x64-setup.exe"
+          $setupPath = Join-Path $artifactRoot $setupName
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $setupPath -Force
+
+          # 收集绿色免安装正式版。
+          Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $portableRoot "VRCS.exe") -Force
+          Get-ChildItem -LiteralPath $releaseRoot -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $portableRoot
+          Copy-Item -LiteralPath "LICENSE", "docs/THIRD_PARTY_NOTICES.md" -Destination $portableRoot -Force
+
+          # 生成 SHA256 校验文件。
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash -LiteralPath (Join-Path $portableRoot "VRCS.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$setupHash  $setupName"
+            "$portableHash  portable/VRCS.exe"
+          ) | Set-Content -LiteralPath (Join-Path $artifactRoot "SHA256SUMS.txt") -Encoding ascii
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: VRCS-release-system-proxy-windows-x64-${{ github.sha }}
+          path: fork-release-artifacts/**
+          if-no-files-found: error
+          retention-days: 90

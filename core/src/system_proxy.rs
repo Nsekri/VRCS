@@ -773,7 +773,7 @@ mod tests {
             parse_windows_proxy_server("socks=127.0.0.1:10808", "wss")
                 .unwrap()
                 .as_str(),
-            "socks5://127.0.0.1:10808/"
+            "socks5://127.0.0.1:10808"
         );
     }
 
@@ -890,7 +890,9 @@ mod tests {
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         });
 
-        let request = format!("ws://{ws_addr}/live").into_client_request().unwrap();
+        let request = format!("ws://{ws_addr}/live")
+            .into_client_request()
+            .unwrap();
         let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
         let mut socket = connect_websocket_via_proxy(request, &proxy_url)
             .await
@@ -945,7 +947,9 @@ mod tests {
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         });
 
-        let request = format!("ws://{ws_addr}/live").into_client_request().unwrap();
+        let request = format!("ws://{ws_addr}/live")
+            .into_client_request()
+            .unwrap();
         let proxy_url = Url::parse(&format!("socks5://{proxy_addr}")).unwrap();
         let mut socket = connect_websocket_via_proxy(request, &proxy_url)
             .await
